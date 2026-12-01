@@ -1,247 +1,254 @@
-import React, { useEffect, useState } from 'react';
-import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { NavLink, useLocation, useNavigate, useOutlet } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Bell, CalendarDays, CheckSquare, FileText, LayoutDashboard, LogOut, Settings } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import {
-  LayoutDashboard,
-  CheckSquare,
-  FileText,
-  Settings,
-  Bell,
-  BellOff,
-  LogOut,
-  Menu,
-  X,
-  Calendar,
-  Download,
-  WifiOff,
-} from 'lucide-react';
+import { useDynamicToasts } from '../context/ToastContext';
 import { useSupabaseConnection } from '../hooks/useSupabaseConnection';
-import { usePwaInstall } from '../hooks/usePwaInstall';
-import { useReminders } from '../context/ReminderContext';
-import { updateAppState } from '../utils/appStateStorage';
+import { useTaskReminders } from '../hooks/useTaskReminders';
+import { taskService } from '../services/taskService';
+import { AnimatedPage, SPRING_SNAPPY } from '../components/MotionPrimitives';
+
+const WelcomeIntro3D = lazy(() =>
+  import('../components/WelcomeIntro3D').then((m) => ({ default: m.WelcomeIntro3D }))
+);
+
+const navItems = [
+  { name: 'Overview', to: '/dashboard', icon: LayoutDashboard },
+  { name: 'Tasks', to: '/tasks', icon: CheckSquare },
+  { name: 'Calendar', to: '/calendar', icon: CalendarDays },
+  { name: 'Notes', to: '/notes', icon: FileText },
+  { name: 'Settings', to: '/settings', icon: Settings },
+];
+
+const routeNames: Record<string, string> = {
+  '/dashboard': 'Overview',
+  '/tasks': 'Tasks',
+  '/calendar': 'Calendar',
+  '/notes': 'Notes',
+  '/settings': 'Settings',
+};
+
+const BrandMark: React.FC<{ size?: number }> = ({ size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="17" rx="4" stroke="currentColor" strokeWidth="2.1" />
+    <path d="M8 2.5V5.5M16 2.5V5.5" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+    <path d="M8.5 13.5L11 16L16 10.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 
 export const AppLayout: React.FC = () => {
   const { user, signOut } = useAuth();
+  const { showPendingReminder } = useDynamicToasts();
   const navigate = useNavigate();
   const location = useLocation();
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const outlet = useOutlet();
   const connection = useSupabaseConnection();
-  const { canInstall, promptInstall, isOnline } = usePwaInstall();
-  const { preferences, activeQueue } = useReminders();
+  useTaskReminders(user?.id);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [introDone, setIntroDone] = useState(false);
+  const email = user?.email ?? 'MyDay member';
+  const initial = email.charAt(0).toUpperCase();
+  const firstName = String(user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'there').split(/[ ._-]/)[0];
 
-  // Persist last visited section so closing and reopening MyDay returns where the user left off
+  const handleIntroComplete = () => {
+    setIntroDone(true);
+  };
+
   useEffect(() => {
-    if (user?.id) {
-      const fullPath = `${location.pathname}${location.search || ''}`;
-      updateAppState(user.id, { lastRoute: fullPath });
-    }
-  }, [user?.id, location.pathname, location.search]);
+    if (!introDone || !user?.id) return;
+    let active = true;
+
+    const checkPending = async () => {
+      try {
+        const pending = await taskService.getTasks('pending');
+        if (active && pending.length > 0) {
+          showPendingReminder(pending);
+        }
+      } catch {
+        // Ignore transient network errors for background nudge
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => void checkPending(), 4500);
+    const intervalId = window.setInterval(() => void checkPending(), 10 * 60 * 1000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [introDone, user?.id, showPendingReminder]);
 
   const handleLogout = async () => {
+    setSignOutError(null);
     try {
       await signOut();
       navigate('/login', { replace: true });
-    } catch (err) {
-      console.error('Logout error:', err);
+    } catch (error) {
+      setSignOutError(error instanceof Error ? error.message : 'Could not sign out. Please try again.');
     }
   };
 
-  const navItems = [
-    { name: 'Dashboard', to: '/dashboard', icon: LayoutDashboard },
-    { name: 'Tasks', to: '/tasks', icon: CheckSquare },
-    { name: 'Notes', to: '/notes', icon: FileText },
-    { name: 'Settings', to: '/settings', icon: Settings },
-  ];
-
   return (
-    <div className="min-h-screen bg-gray-50 flex flex-col">
-      {/* Offline Banner */}
-      {!isOnline && (
-        <div className="bg-slate-800 text-white px-4 py-1.5 text-xs text-center flex items-center justify-center gap-2">
-          <WifiOff className="w-3.5 h-3.5 shrink-0" />
-          <span>You are offline. Cached app shell is active; local note drafts are still saved on this device.</span>
-        </div>
+    <div className="app-shell">
+      {!introDone && (
+        <Suspense fallback={null}>
+          <WelcomeIntro3D userName={firstName} onComplete={handleIntroComplete} />
+        </Suspense>
       )}
+      <AnimatePresence>
+        {(!connection.isConfigured || connection.isReachable === false) && (
+          <motion.div
+            className="connection-banner"
+            role="status"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.22 }}
+          >
+            {!connection.isConfigured
+              ? 'Connect Supabase in your local environment to sync tasks and notes.'
+              : `Connection check: ${connection.error || 'Could not reach Supabase.'}`}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {/* Top Warning Banner if Supabase is unconfigured or unreachable while online */}
-      {isOnline && (!connection.isConfigured || connection.isReachable === false) && (
-        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-800 text-center font-medium">
-          {!connection.isConfigured
-            ? 'Supabase credentials are not configured in .env. Please set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
-            : `Supabase connection warning: ${connection.error || 'Unable to reach Supabase Auth endpoint.'}`}
-        </div>
-      )}
+      <aside className="app-sidebar" aria-label="Main sidebar">
+        <NavLink to="/dashboard" className="brand-link" aria-label="MyDay home">
+          <motion.span
+            className="brand-symbol"
+            whileHover={{ rotate: -6, scale: 1.06 }}
+            whileTap={{ scale: 0.94 }}
+            transition={SPRING_SNAPPY}
+          >
+            <BrandMark size={18} />
+          </motion.span>
+          <span>
+            <span className="brand-copy">MyDay</span>
+            <span className="brand-subtitle">Personal workspace</span>
+          </span>
+        </NavLink>
 
-      {/* Main Navigation Header */}
-      <header className="bg-white border-b border-gray-200 sticky top-0 z-40">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex justify-between h-14 items-center">
-            {/* Logo */}
-            <div className="flex items-center gap-3">
-              <NavLink to="/dashboard" className="flex items-center gap-2 text-blue-600 font-bold text-lg">
-                <Calendar className="w-5 h-5 text-blue-600" />
-                <span>MyDay</span>
+        <div className="nav-caption">Workspace</div>
+        <nav className="primary-nav" aria-label="Primary navigation">
+          {navItems.map(({ name, to, icon: Icon }) => {
+            const isActive = location.pathname === to || (to === '/dashboard' && location.pathname === '/');
+            return (
+              <NavLink key={to} to={to} className={isActive ? 'active' : ''}>
+                {isActive && (
+                  <motion.span
+                    layoutId="sidebar-active-pill"
+                    className="sidebar-active-pill"
+                    transition={SPRING_SNAPPY}
+                  />
+                )}
+                <motion.span
+                  className="nav-item-inner"
+                  whileHover={{ x: 2 }}
+                  whileTap={{ scale: 0.97 }}
+                  transition={{ duration: 0.14 }}
+                >
+                  <Icon aria-hidden="true" />
+                  <span>{name}</span>
+                </motion.span>
               </NavLink>
+            );
+          })}
+        </nav>
 
-              {/* Desktop Nav Links */}
-              <nav className="hidden md:flex ml-8 space-x-1">
-                {navItems.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <NavLink
-                      key={item.to}
-                      to={item.to}
-                      className={({ isActive }) =>
-                        `inline-flex items-center px-3 py-1.5 rounded-md text-sm font-medium transition-colors ${
-                          isActive
-                            ? 'bg-blue-50 text-blue-700'
-                            : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'
-                        }`
-                      }
-                    >
-                      <Icon className="w-4 h-4 mr-2" />
-                      {item.name}
-                    </NavLink>
-                  );
-                })}
-              </nav>
-            </div>
+        <div className="sidebar-footer">
+          <motion.span
+            className="user-avatar"
+            aria-hidden="true"
+            whileHover={{ scale: 1.06 }}
+            transition={SPRING_SNAPPY}
+          >
+            {initial}
+          </motion.span>
+          <div className="user-meta">
+            <strong title={email}>{email}</strong>
+            <span>Signed in</span>
+          </div>
+          <motion.button
+            className="icon-button"
+            type="button"
+            onClick={handleLogout}
+            aria-label="Sign out"
+            title="Sign out"
+            whileHover={{ scale: 1.08 }}
+            whileTap={{ scale: 0.92 }}
+            transition={SPRING_SNAPPY}
+          >
+            <LogOut />
+          </motion.button>
+        </div>
+      </aside>
 
-            {/* Desktop User Section */}
-            <div className="hidden md:flex items-center gap-3">
+      <div className="app-main">
+        <header className="app-topbar">
+          <span className="mobile-brand">
+            <motion.span
+              className="brand-symbol"
+              whileTap={{ scale: 0.92, rotate: -6 }}
+              transition={SPRING_SNAPPY}
+            >
+              <BrandMark size={15} />
+            </motion.span>
+            MyDay
+          </span>
+          <span className="topbar-title">
+            {routeNames[location.pathname] || 'Workspace'}
+          </span>
+          <div className="topbar-right">
+            <span className="topbar-date">
+              {new Intl.DateTimeFormat('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date())}
+            </span>
+            <motion.div whileHover={{ scale: 1.08 }} whileTap={{ scale: 0.9 }} transition={SPRING_SNAPPY}>
               <NavLink
                 to="/settings"
-                title={
-                  preferences.enabled
-                    ? `Reminders active (${preferences.mode})`
-                    : 'Reminders paused'
-                }
-                className="relative p-1.5 rounded-md text-gray-500 hover:text-gray-800 hover:bg-gray-100 transition-colors"
-                aria-label="Notification settings"
+                className="icon-button"
+                aria-label="Notification and reminder settings"
+                title="Reminder settings"
               >
-                {preferences.enabled ? (
-                  <Bell className="w-4 h-4 text-blue-600" />
-                ) : (
-                  <BellOff className="w-4 h-4 text-gray-400" />
-                )}
-                {activeQueue.length > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-white" />
-                )}
+                <Bell />
               </NavLink>
-              {canInstall && (
-                <button
-                  type="button"
-                  onClick={promptInstall}
-                  className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 transition-colors"
-                  title="Install MyDay app"
-                >
-                  <Download className="w-3.5 h-3.5 mr-1" />
-                  Install App
-                </button>
-              )}
-              <span className="text-xs text-gray-500 max-w-[220px] truncate" title={user?.email}>
-                {user?.email}
-              </span>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded hover:bg-gray-50 transition-colors"
-                title="Log out"
-              >
-                <LogOut className="w-3.5 h-3.5 mr-1" />
-                Log out
-              </button>
-            </div>
-
-            {/* Mobile Menu Button */}
-            <div className="md:hidden flex items-center gap-1.5">
-              {canInstall && (
-                <button
-                  type="button"
-                  onClick={promptInstall}
-                  className="inline-flex items-center px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded"
-                  title="Install MyDay app"
-                >
-                  <Download className="w-3.5 h-3.5 mr-1" />
-                  Install
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-                className="p-1.5 rounded-md text-gray-500 hover:text-gray-700 hover:bg-gray-100 focus:outline-none"
-                aria-label="Toggle navigation menu"
-              >
-                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-              </button>
-            </div>
+            </motion.div>
           </div>
-        </div>
+        </header>
 
-        {/* Mobile Dropdown Menu */}
-        {mobileMenuOpen && (
-          <div className="md:hidden border-t border-gray-200 bg-white px-4 pt-2 pb-3 space-y-1">
-            <div className="px-3 py-1 mb-2 text-xs text-gray-500 border-b border-gray-100 truncate">
-              Signed in as: <span className="font-semibold">{user?.email}</span>
-            </div>
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  onClick={() => setMobileMenuOpen(false)}
-                  className={({ isActive }) =>
-                    `flex items-center px-3 py-2 rounded-md text-base font-medium ${
-                      isActive
-                        ? 'bg-blue-50 text-blue-700'
-                        : 'text-gray-700 hover:bg-gray-100'
-                    }`
-                  }
-                >
-                  <Icon className="w-5 h-5 mr-3" />
-                  {item.name}
-                </NavLink>
-              );
-            })}
-            <div className="pt-2 border-t border-gray-100">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  handleLogout();
-                }}
-                className="w-full flex items-center px-3 py-2 rounded-md text-base font-medium text-red-600 hover:bg-red-50"
-              >
-                <LogOut className="w-5 h-5 mr-3" />
-                Log out
-              </button>
-            </div>
-          </div>
-        )}
-      </header>
+        {signOutError && <div className="connection-banner" role="alert">{signOutError}</div>}
 
-      {/* Main Content Area — keyed by user?.id so switching accounts never leaks in-memory state */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        <Outlet key={user?.id} />
-      </main>
+        <main className="app-content" key={user?.id}>
+          {outlet && (
+            <AnimatedPage key={location.pathname}>
+              {outlet}
+            </AnimatedPage>
+          )}
+        </main>
+      </div>
 
-      {/* Mobile Bottom Navigation Bar for Android / Touch devices */}
-      <nav className="md:hidden bg-white border-t border-gray-200 fixed bottom-0 left-0 right-0 z-30 flex justify-around py-2">
-        {navItems.map((item) => {
-          const Icon = item.icon;
+      <nav className="mobile-nav" aria-label="Primary navigation">
+        {navItems.map(({ name, to, icon: Icon }) => {
+          const isActive = location.pathname === to || (to === '/dashboard' && location.pathname === '/');
           return (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) =>
-                `flex flex-col items-center text-xs font-medium px-3 py-1 ${
-                  isActive ? 'text-blue-600' : 'text-gray-500 hover:text-gray-900'
-                }`
-              }
-            >
-              <Icon className="w-5 h-5 mb-0.5" />
-              <span>{item.name}</span>
+            <NavLink key={to} to={to} aria-label={name} className={isActive ? 'active' : ''}>
+              {isActive && (
+                <motion.span
+                  layoutId="mobile-active-pill"
+                  className="mobile-active-pill"
+                  transition={SPRING_SNAPPY}
+                />
+              )}
+              <motion.span
+                className="mobile-nav-inner"
+                whileTap={{ scale: 0.88 }}
+                animate={isActive ? { y: -1 } : { y: 0 }}
+                transition={SPRING_SNAPPY}
+              >
+                <Icon aria-hidden="true" />
+                <span>{name}</span>
+              </motion.span>
             </NavLink>
           );
         })}

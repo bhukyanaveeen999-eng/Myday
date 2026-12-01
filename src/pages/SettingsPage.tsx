@@ -1,553 +1,450 @@
-import React, { useState } from 'react';
-import { useReminders } from '../context/ReminderContext';
-import { notificationService } from '../services/notificationService';
-import { ALARM_SOUND_OPTIONS } from '../utils/alarmAudio';
-import type { AlarmSoundId, NotificationMode } from '../types/database.types';
-import { formatDateTime } from '../utils/dateUtils';
+import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Bell, CheckCircle2, Download, Music, Play, ShieldCheck, Smartphone, Square, Upload, Volume2 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { useDynamicToasts } from '../context/ToastContext';
 import {
-  Bell,
-  BellOff,
-  BellRing,
-  Volume2,
-  VolumeX,
-  Sparkles,
-  Play,
-  CheckCircle2,
-  AlertCircle,
-  ShieldAlert,
-  Smartphone,
-  Clock,
-  Loader2,
-} from 'lucide-react';
+  clearCustomRingtone,
+  DEFAULT_REMINDER_SETTINGS,
+  getCustomRingtone,
+  getReminderSettings,
+  saveCustomRingtone,
+  saveReminderSettings,
+  type ReminderLead,
+  type ReminderSettings,
+} from '../services/reminderService';
+import { subscribeToWebPush, syncReminderPreferencesToBackend } from '../services/pushService';
+import {
+  playRingtone,
+  RINGTONE_OPTIONS,
+  stopRingtone,
+  unlockAudioContext,
+  type RingtoneId,
+} from '../services/soundService';
+import { EASE_EXPO, SPRING_SNAPPY, StaggerItem, StaggerList } from '../components/MotionPrimitives';
 
-const NOTIFICATION_MODES: Array<{
-  id: NotificationMode;
-  label: string;
-  description: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  {
-    id: 'ring',
-    label: 'Ring',
-    description: 'Play the repeating alarm sound when a reminder becomes due.',
-    icon: Volume2,
-  },
-  {
-    id: 'blink',
-    label: 'Blink',
-    description: 'Show a subtle visually blinking alert without playing sound.',
-    icon: Sparkles,
-  },
-  {
-    id: 'both',
-    label: 'Both (Ring + Blink)',
-    description: 'Play the repeating alarm sound and show a blinking alert together.',
-    icon: BellRing,
-  },
-  {
-    id: 'silent',
-    label: 'Silent',
-    description: 'Display a calm standard notification without sound or blinking.',
-    icon: VolumeX,
-  },
-];
+type PermissionState = 'granted' | 'denied' | 'default' | 'unsupported';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 export const SettingsPage: React.FC = () => {
-  const {
-    preferences,
-    preferencesLoading,
-    browserPermission,
-    audioUnlocked,
-    upcomingCount,
-    nextDueAt,
-    isDeviceSubscribed,
-    registeredDeviceCount,
-    updatePreferences,
-    requestNotificationPermission,
-    unlockAudioManually,
-    previewAlarmSound,
-    triggerTestNotification,
-    toggleWebPush,
-  } = useReminders();
+  const { user } = useAuth();
+  const { showScheduledAlarm } = useDynamicToasts();
+  const userId = user?.id;
+  const [settings, setSettings] = useState<ReminderSettings>(DEFAULT_REMINDER_SETTINGS);
+  const [permission, setPermission] = useState<PermissionState>('unsupported');
+  const [message, setMessage] = useState<string | null>(null);
+  const [requesting, setRequesting] = useState(false);
+  const [customToneName, setCustomToneName] = useState<string | null>(null);
+  const [isPlayingPreview, setIsPlayingPreview] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isInstalledPwa, setIsInstalledPwa] = useState(false);
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [pushBusy, setPushBusy] = useState(false);
+  useEffect(() => {
+    if (userId) {
+      setSettings(getReminderSettings(userId));
+      setCustomToneName(getCustomRingtone(userId)?.name ?? null);
+    }
+    setPermission(typeof Notification === 'undefined' ? 'unsupported' : Notification.permission);
 
-  const hasVapidKey = Boolean(notificationService.getVapidPublicKey());
-  const pushSupported = notificationService.isPushSupported();
+    if (typeof window !== 'undefined') {
+      const standalone =
+        window.matchMedia('(display-mode: standalone)').matches ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+      setIsInstalledPwa(standalone);
 
-  const showFeedback = (type: 'success' | 'error', text: string) => {
-    setStatusMessage({ type, text });
+      const onBeforeInstall = (e: Event) => {
+        e.preventDefault();
+        setInstallPrompt(e as BeforeInstallPromptEvent);
+      };
+      const onAppInstalled = () => {
+        setInstallPrompt(null);
+        setIsInstalledPwa(true);
+      };
+
+      window.addEventListener('beforeinstallprompt', onBeforeInstall);
+      window.addEventListener('appinstalled', onAppInstalled);
+      return () => {
+        window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+        window.removeEventListener('appinstalled', onAppInstalled);
+      };
+    }
+  }, [userId]);
+
+  const update = (next: ReminderSettings) => {
+    setSettings(next);
+    if (userId) {
+      saveReminderSettings(userId, next);
+      void syncReminderPreferencesToBackend(userId, next);
+    }
   };
 
-  const handleToggleEnabled = async () => {
+  const toggleReminders = async () => {
+    setMessage(null);
+    unlockAudioContext();
+    if (settings.enabled) {
+      update({ ...settings, enabled: false });
+      return;
+    }
+    if (typeof Notification === 'undefined') {
+      update({ ...settings, enabled: true });
+      setMessage('Browser notifications are not supported here, so in-app ringing pop-ups will be used.');
+      return;
+    }
     try {
-      await updatePreferences({ enabled: !preferences.enabled });
-      showFeedback('success', !preferences.enabled ? 'Reminder notifications enabled.' : 'Reminder notifications paused.');
-    } catch {
-      showFeedback('error', 'Could not save preference. Please check your connection.');
-    }
-  };
-
-  const handleModeChange = async (mode: NotificationMode) => {
-    try {
-      await updatePreferences({ mode });
-      showFeedback('success', `Notification mode set to "${mode}".`);
-    } catch {
-      showFeedback('error', 'Failed to update notification mode.');
-    }
-  };
-
-  const handleSoundChange = async (sound: AlarmSoundId) => {
-    try {
-      await updatePreferences({ sound });
-    } catch {
-      showFeedback('error', 'Failed to update alarm sound.');
-    }
-  };
-
-  const handleVolumeCommit = async (volume: number) => {
-    try {
-      await updatePreferences({ volume });
-    } catch {
-      showFeedback('error', 'Failed to update volume.');
-    }
-  };
-
-  const handlePreviewSound = async () => {
-    const ok = await previewAlarmSound();
-    if (!ok) {
-      showFeedback('error', 'Audio playback is unavailable in this browser.');
-    }
-  };
-
-  const handleRequestPermission = async () => {
-    const result = await requestNotificationPermission();
-    if (result === 'granted') {
-      await updatePreferences({ browser_notifications_enabled: true });
-      showFeedback('success', 'Browser notification permission granted.');
-    } else if (result === 'denied') {
-      showFeedback(
-        'error',
-        'Notification permission was blocked. Enable notifications for this site in your browser settings.'
-      );
-    }
-  };
-
-  const handleToggleBrowserNotifications = async () => {
-    const next = !preferences.browser_notifications_enabled;
-    if (next && browserPermission === 'default') {
-      const perm = await requestNotificationPermission();
-      if (perm !== 'granted') {
-        showFeedback('error', 'Permission not granted. Browser notifications remain off.');
-        return;
+      setRequesting(true);
+      const nextPermission =
+        Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
+      setPermission(nextPermission);
+      if (nextPermission === 'granted') {
+        update({ ...settings, enabled: true });
+        if (userId) {
+          const pushRes = await subscribeToWebPush(userId);
+          if (pushRes.ok) {
+            setPushStatus('Background Web Push active — this device will receive reminders even when closed.');
+          } else if (pushRes.reason === 'NO_VAPID_KEY') {
+            setPushStatus('Local PWA notifications enabled. Add VITE_VAPID_PUBLIC_KEY to enable closed-app server push.');
+          }
+        }
+      } else {
+        update({ ...settings, enabled: true });
+        setMessage(
+          nextPermission === 'denied'
+            ? 'OS notifications are blocked, but in-app ringing pop-ups are still active while MyDay is open.'
+            : 'Allow notifications in the browser prompt for background alerts.'
+        );
       }
-    }
-    try {
-      await updatePreferences({ browser_notifications_enabled: next });
-      showFeedback('success', next ? 'Browser notifications enabled.' : 'Browser notifications disabled.');
     } catch {
-      showFeedback('error', 'Failed to update browser notification setting.');
-    }
-  };
-
-  const handleToggleWebPush = async () => {
-    setPushBusy(true);
-    try {
-      const res = await toggleWebPush(!isDeviceSubscribed);
-      showFeedback(res.ok ? 'success' : 'error', res.message || '');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update Web Push subscription.';
-      showFeedback('error', msg);
+      setMessage('The browser could not request notification permission.');
     } finally {
-      setPushBusy(false);
+      setRequesting(false);
     }
   };
 
-  const handleTestNotification = async () => {
-    await unlockAudioManually();
-    if (preferences.browser_notifications_enabled && browserPermission === 'default') {
-      await requestNotificationPermission();
+  const selectRingtone = (toneId: RingtoneId) => {
+    unlockAudioContext();
+    if (toneId === 'custom' && (!userId || !getCustomRingtone(userId))) {
+      fileInputRef.current?.click();
+      return;
     }
-    await triggerTestNotification();
+    const next = { ...settings, ringtone: toneId };
+    update(next);
+    if (next.soundEnabled !== false) {
+      const custom = userId && toneId === 'custom' ? getCustomRingtone(userId) : null;
+      playRingtone(toneId, custom?.dataUrl, 1);
+    }
   };
 
-  const permissionBadge = () => {
-    switch (browserPermission) {
-      case 'granted':
-        return <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-green-50 text-green-700 border border-green-200">Granted</span>;
-      case 'denied':
-        return <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">Blocked</span>;
-      case 'default':
-        return <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">Not Requested</span>;
-      default:
-        return <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">Unsupported</span>;
+  const handleUploadCustomTone = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file || !userId) return;
+    if (file.size > 1.5 * 1024 * 1024) {
+      setMessage('Please choose an audio file under 1.5 MB so it can be stored offline.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') return;
+      try {
+        saveCustomRingtone(userId, file.name, reader.result);
+        setCustomToneName(file.name);
+        const next: ReminderSettings = { ...settings, ringtone: 'custom', soundEnabled: true };
+        update(next);
+        playRingtone('custom', reader.result, 1);
+        setMessage(null);
+      } catch {
+        setMessage('Could not store this audio file locally. Try a smaller file.');
+      }
+    };
+    reader.readAsDataURL(file);
+    event.target.value = '';
+  };
+
+  const handleTestAlarm = () => {
+    unlockAudioContext();
+    if (isPlayingPreview) {
+      stopRingtone();
+      setIsPlayingPreview(false);
+      return;
+    }
+    setIsPlayingPreview(true);
+    const custom = userId && settings.ringtone === 'custom' ? getCustomRingtone(userId) : null;
+    playRingtone(settings.ringtone || 'chime', custom?.dataUrl, 2);
+    showScheduledAlarm(
+      {
+        id: 'preview-alarm',
+        user_id: userId || '',
+        title: 'Test Scheduled Alarm',
+        description: 'Rings continuously for 2 min, then re-rings every 5 min until stopped.',
+        status: 'pending',
+        priority: 'high',
+        scheduled_at: new Date().toISOString(),
+        timezone: 'Asia/Kolkata',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        onStop: () => setIsPlayingPreview(false),
+        statusNote: 'Preview alarm',
+      }
+    );
+    window.setTimeout(() => setIsPlayingPreview(false), 3400);
+  };
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      setInstallPrompt(null);
     }
   };
+
+  const permissionLabel =
+    permission === 'granted'
+      ? 'Allowed in this browser'
+      : permission === 'denied'
+        ? 'Blocked in browser (in-app alarms still work)'
+        : permission === 'unsupported'
+          ? 'Not supported'
+          : 'Not enabled yet';
 
   return (
-    <div className="space-y-6 pb-20 md:pb-12 max-w-4xl">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Settings</h1>
-          <p className="text-sm text-gray-500">
-            Configure reminder alarms, blinking alerts, sound, and PWA notifications.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void handleTestNotification()}
-          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 shadow-xs transition-colors shrink-0"
-        >
-          <BellRing className="w-4 h-4" />
-          Test Notification
-        </button>
-      </div>
-
-      {/* Feedback Banner */}
-      {statusMessage && (
-        <div
-          className={`p-3.5 rounded-lg border text-sm flex items-start gap-2.5 ${
-            statusMessage.type === 'success'
-              ? 'bg-green-50 border-green-200 text-green-800'
-              : 'bg-red-50 border-red-200 text-red-700'
-          }`}
-        >
-          {statusMessage.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
-          ) : (
-            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          )}
-          <span className="flex-1">{statusMessage.text}</span>
-          <button
-            type="button"
-            onClick={() => setStatusMessage(null)}
-            className="text-xs underline"
-          >
-            Close
-          </button>
-        </div>
-      )}
-
-      {/* Notification Status Indicator Card */}
-      <div className="bg-white rounded-lg border border-gray-200 shadow-xs p-5">
-        <div className="flex items-center justify-between gap-3 pb-3 border-b border-gray-100">
-          <div className="flex items-center gap-2">
-            {preferences.enabled ? (
-              <Bell className="w-5 h-5 text-blue-600" />
-            ) : (
-              <BellOff className="w-5 h-5 text-gray-400" />
-            )}
-            <h2 className="text-base font-semibold text-gray-900">Notification Status</h2>
-          </div>
-
-          {preferencesLoading ? (
-            <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
-          ) : (
-            <span
-              className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
-                preferences.enabled
-                  ? 'bg-blue-50 text-blue-700 border-blue-200'
-                  : 'bg-gray-100 text-gray-600 border-gray-200'
-              }`}
-            >
-              {preferences.enabled ? `Active · ${preferences.mode.toUpperCase()}` : 'Paused'}
+    <div className="page-stack">
+      <header className="dashboard-hero page-hero-settings">
+        <div className="dashboard-hero-body">
+          <div className="dashboard-header-meta">
+            <span className="hero-eyebrow">⚙️ Preferences &amp; Alarms</span>
+            <span className="hero-completion-pill">
+              <span className="completion-pill-dot" />
+              {settings.enabled ? 'Reminders active' : 'Reminders off'}
             </span>
-          )}
+          </div>
+          <h1>Settings</h1>
+          <p>Configure scheduled alarms, custom ringtones, and install MyDay as an app.</p>
         </div>
+      </header>
 
-        <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="p-3 rounded-md bg-gray-50 border border-gray-100">
-            <p className="text-[11px] font-medium text-gray-500 uppercase">Scheduled</p>
-            <p className="mt-1 text-sm font-semibold text-gray-900">
-              {upcomingCount} {upcomingCount === 1 ? 'reminder' : 'reminders'}
-            </p>
-            {nextDueAt && (
-              <p className="mt-0.5 text-[11px] text-gray-500 flex items-center gap-1 truncate">
-                <Clock className="w-3 h-3 shrink-0" />
-                Next: {formatDateTime(nextDueAt)}
-              </p>
-            )}
-          </div>
-
-          <div className="p-3 rounded-md bg-gray-50 border border-gray-100">
-            <p className="text-[11px] font-medium text-gray-500 uppercase">Browser Permission</p>
-            <div className="mt-1.5">{permissionBadge()}</div>
-          </div>
-
-          <div className="p-3 rounded-md bg-gray-50 border border-gray-100">
-            <p className="text-[11px] font-medium text-gray-500 uppercase">Alarm Audio</p>
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <span
-                className={`text-xs font-semibold ${
-                  audioUnlocked ? 'text-green-700' : 'text-amber-700'
-                }`}
-              >
-                {audioUnlocked ? 'Ready' : 'Tap to Unlock'}
-              </span>
-              {!audioUnlocked && (
-                <button
-                  type="button"
-                  onClick={() => void unlockAudioManually()}
-                  className="text-[11px] font-medium text-blue-600 hover:underline"
-                >
-                  Enable
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="p-3 rounded-md bg-gray-50 border border-gray-100">
-            <p className="text-[11px] font-medium text-gray-500 uppercase">Closed-App Push</p>
-            <p className="mt-1 text-xs font-semibold text-gray-800">
-              {isDeviceSubscribed
-                ? `Active (${registeredDeviceCount} ${registeredDeviceCount === 1 ? 'device' : 'devices'})`
-                : hasVapidKey
-                ? registeredDeviceCount > 0
-                  ? `Not on this device (${registeredDeviceCount} other)`
-                  : 'Ready to Enable'
-                : 'Needs VAPID Keys'}
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Master Enable + Mode Selection */}
-      <div className="bg-white rounded-lg border border-gray-200 shadow-xs p-5 space-y-5">
-        <div className="flex items-center justify-between gap-4 pb-4 border-b border-gray-100">
-          <div>
-            <h2 className="text-base font-semibold text-gray-900">Enable Reminder Alerts</h2>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Trigger alarms and alerts automatically when scheduled tasks reach their due time.
-            </p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={preferences.enabled}
-            onClick={() => void handleToggleEnabled()}
-            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 ${
-              preferences.enabled ? 'bg-blue-600' : 'bg-gray-300'
-            }`}
-          >
-            <span
-              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
-                preferences.enabled ? 'translate-x-5' : 'translate-x-0'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* 4 Notification Modes */}
-        <div className={!preferences.enabled ? 'opacity-50 pointer-events-none' : ''}>
-          <h3 className="text-sm font-semibold text-gray-900 mb-3">Notification Mode</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {NOTIFICATION_MODES.map((item) => {
-              const Icon = item.icon;
-              const selected = preferences.mode === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => void handleModeChange(item.id)}
-                  className={`text-left p-4 rounded-lg border transition-all flex items-start gap-3 ${
-                    selected
-                      ? 'border-blue-500 bg-blue-50/60 ring-1 ring-blue-500'
-                      : 'border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50'
-                  }`}
-                >
-                  <div
-                    className={`p-2 rounded-md shrink-0 ${
-                      selected ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-gray-900">{item.label}</p>
-                    <p className="text-xs text-gray-500 mt-0.5">{item.description}</p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Alarm Sound & Volume */}
-        <div
-          className={`pt-4 border-t border-gray-100 space-y-4 ${
-            !preferences.enabled || preferences.mode === 'blink' || preferences.mode === 'silent'
-              ? 'opacity-60'
-              : ''
-          }`}
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-gray-900">Alarm Sound & Volume</h3>
-              <p className="text-xs text-gray-500">
-                Used in Ring and Both modes. Synthesized offline via Web Audio API.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handlePreviewSound()}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 transition-colors shrink-0"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              Preview Sound
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="alarm-sound-select" className="block text-xs font-medium text-gray-700 mb-1">
-                Alarm Tone
-              </label>
-              <select
-                id="alarm-sound-select"
-                value={preferences.sound}
-                onChange={(e) => void handleSoundChange(e.target.value as AlarmSoundId)}
-                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-              >
-                {ALARM_SOUND_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label} — {opt.description}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label htmlFor="alarm-volume-range" className="text-xs font-medium text-gray-700">
-                  Alarm Volume
-                </label>
-                <span className="text-xs font-semibold text-gray-700">
-                  {Math.round(preferences.volume * 100)}%
-                </span>
+      <StaggerList className="settings-grid">
+        <StaggerItem>
+          <section className="surface-card settings-card" aria-labelledby="reminders-heading">
+            <div className="settings-title">
+              <motion.span className="settings-icon" whileHover={{ rotate: 12, scale: 1.06 }} transition={SPRING_SNAPPY}>
+                <Bell />
+              </motion.span>
+              <div>
+                <h2 id="reminders-heading">Scheduled Alarms &amp; Sound</h2>
+                <p>Pop up alerts with your chosen ringing tone on laptop and mobile.</p>
               </div>
-              <input
-                id="alarm-volume-range"
-                type="range"
-                min={0}
-                max={100}
-                step={5}
-                value={Math.round(preferences.volume * 100)}
-                onChange={(e) => {
-                  const v = Number(e.target.value) / 100;
-                  void handleVolumeCommit(v);
-                }}
-                className="w-full accent-blue-600 cursor-pointer mt-2"
-              />
             </div>
-          </div>
-        </div>
-      </div>
 
-      {/* Native Browser & PWA Background Push Notifications */}
-      <div className="bg-white rounded-lg border border-gray-200 shadow-xs p-5 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-gray-900">Browser & PWA Notifications</h2>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Display native system notifications with Snooze and Dismiss actions via the PWA Service Worker.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {browserPermission === 'default' && (
-              <button
+            <div className="setting-row">
+              <div className="setting-copy">
+                <strong>Enable scheduled reminders</strong>
+                <span>{permissionLabel}</span>
+              </div>
+              <motion.button
+                className="switch"
                 type="button"
-                onClick={() => void handleRequestPermission()}
-                className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700"
+                role="switch"
+                aria-checked={settings.enabled}
+                aria-label="Enable task reminders"
+                disabled={requesting}
+                onClick={() => void toggleReminders()}
+                whileTap={{ scale: 0.92 }}
+                transition={SPRING_SNAPPY}
               >
-                Allow Notifications
-              </button>
-            )}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={preferences.browser_notifications_enabled}
-              disabled={browserPermission === 'unsupported' || browserPermission === 'denied'}
-              onClick={() => void handleToggleBrowserNotifications()}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                preferences.browser_notifications_enabled && browserPermission === 'granted'
-                  ? 'bg-blue-600'
-                  : 'bg-gray-300'
-              }`}
-            >
-              <span
-                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
-                  preferences.browser_notifications_enabled && browserPermission === 'granted'
-                    ? 'translate-x-5'
-                    : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
-        </div>
-
-        {/* Denied Permission Guidance */}
-        {browserPermission === 'denied' && (
-          <div className="p-3.5 bg-red-50 border border-red-200 rounded-md flex items-start gap-2.5 text-xs text-red-800">
-            <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
-            <div>
-              <p className="font-semibold">Browser notifications are blocked</p>
-              <p className="mt-0.5">
-                In-app alarms and blinking alerts still work while MyDay is open. To re-enable native system notifications, click the lock/site-settings icon in your browser address bar, set Notifications to <strong>Allow</strong>, and refresh.
-              </p>
+                {requesting ? '…' : ''}
+              </motion.button>
             </div>
-          </div>
-        )}
 
-        {/* Background Web Push Section */}
-        <div className="pt-4 border-t border-gray-100 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Smartphone className="w-4 h-4 text-gray-500" />
-                <h3 className="text-sm font-semibold text-gray-900">
-                  Background Web Push (When App Is Closed)
-                </h3>
+            <div className="setting-row">
+              <div className="setting-copy">
+                <strong>Ringing sound alert</strong>
+                <span>Play your chosen ringtone when a scheduled task arrives</span>
               </div>
-              <p className="text-xs text-gray-500">
-                Delivers reminders via Web Push + Supabase Cron even when MyDay or your browser is closed.
-                {registeredDeviceCount > 0 && (
-                  <> Registered devices for your account: <strong>{registeredDeviceCount}</strong>.</>
-                )}
-              </p>
-              {!hasVapidKey && (
-                <p className="text-xs text-amber-700">
-                  Server setup needed: configure <code className="font-mono bg-amber-50 px-1 rounded">VITE_VAPID_PUBLIC_KEY</code> in <code className="font-mono">.env</code> and deploy the <code className="font-mono">send-due-reminders</code> Supabase Edge Function.
-                </p>
-              )}
+              <motion.button
+                className="switch"
+                type="button"
+                role="switch"
+                aria-checked={settings.soundEnabled !== false}
+                aria-label="Enable ringing sound"
+                onClick={() => {
+                  unlockAudioContext();
+                  update({ ...settings, soundEnabled: settings.soundEnabled === false });
+                }}
+                whileTap={{ scale: 0.92 }}
+                transition={SPRING_SNAPPY}
+              />
             </div>
 
-            <button
-              type="button"
-              disabled={!pushSupported || !hasVapidKey || pushBusy || browserPermission === 'denied'}
-              onClick={() => void handleToggleWebPush()}
-              className={`px-3.5 py-2 text-xs font-medium rounded-md border transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
-                isDeviceSubscribed
-                  ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-              }`}
-            >
-              {pushBusy
-                ? 'Updating...'
-                : isDeviceSubscribed
-                ? 'Disable Push on This Device'
-                : 'Enable Push on This Device'}
-            </button>
-          </div>
+            <label className="setting-row setting-select-row">
+              <span className="setting-copy">
+                <strong>Lead time</strong>
+                <span>How early should MyDay ring before the task?</span>
+              </span>
+              <select
+                className="field-select reminder-select"
+                value={settings.minutesBefore}
+                disabled={!settings.enabled}
+                onChange={(event) => update({ ...settings, minutesBefore: Number(event.target.value) as ReminderLead })}
+              >
+                <option value={0}>At scheduled time</option>
+                <option value={5}>5 minutes before</option>
+                <option value={15}>15 minutes before</option>
+                <option value={30}>30 minutes before</option>
+              </select>
+            </label>
 
-          <p className="text-[11px] text-gray-500 bg-gray-50 border border-gray-100 rounded-md p-2.5">
-            <strong>Browser &amp; OS behavior note:</strong> While MyDay is open, Ring/Blink modes play repeating custom alarm audio and visual blinking. When MyDay is closed, background Web Push shows a native OS notification respecting Silent vs. Alert mode—native notification sound and vibration are controlled by your OS and browser (browsers cannot continuously ring or blink custom UI while closed).
-          </p>
+            <div className="ringtone-section">
+              <div className="ringtone-header">
+                <div>
+                  <strong><Music size={14} /> Choose ringing tone</strong>
+                  <span>Tap a tone to preview and select it</span>
+                </div>
+                <motion.button
+                  type="button"
+                  className="button-secondary"
+                  onClick={handleTestAlarm}
+                  whileTap={{ scale: 0.95 }}
+                >
+                  {isPlayingPreview ? <Square size={13} /> : <Play size={13} />}
+                  {isPlayingPreview ? 'Stop' : 'Test alarm'}
+                </motion.button>
+              </div>
+
+              <div className="ringtone-grid">
+                {RINGTONE_OPTIONS.map((tone) => {
+                  const selected = (settings.ringtone || 'chime') === tone.id;
+                  return (
+                    <motion.button
+                      key={tone.id}
+                      type="button"
+                      className={`ringtone-chip ${selected ? 'selected' : ''}`}
+                      onClick={() => selectRingtone(tone.id)}
+                      whileTap={{ scale: 0.96 }}
+                    >
+                      <span className="ringtone-emoji">{tone.emoji}</span>
+                      <span className="ringtone-meta">
+                        <strong>{tone.label}</strong>
+                        <span>
+                          {tone.id === 'custom' && customToneName ? customToneName : tone.description}
+                        </span>
+                      </span>
+                    </motion.button>
+                  );
+                })}
+              </div>
+
+              <div className="custom-tone-bar">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={handleUploadCustomTone}
+                />
+                <button
+                  type="button"
+                  className="button-quiet"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload size={14} />
+                  {customToneName ? `Replace custom audio (${customToneName})` : 'Upload custom ringtone (.mp3 / .wav)'}
+                </button>
+                {customToneName && userId && (
+                  <button
+                    type="button"
+                    className="button-quiet"
+                    onClick={() => {
+                      clearCustomRingtone(userId);
+                      setCustomToneName(null);
+                      if (settings.ringtone === 'custom') {
+                        update({ ...settings, ringtone: 'chime' });
+                      }
+                    }}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <AnimatePresence>
+              {(message || pushStatus) && (
+                <motion.p
+                  className="settings-message"
+                  role="status"
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={SPRING_SNAPPY}
+                >
+                  {message || pushStatus}
+                </motion.p>
+              )}
+            </AnimatePresence>
+          </section>
+        </StaggerItem>
+
+        <StaggerItem>
+          <aside className="settings-aside pwa-install-card">
+            <Smartphone />
+            <strong>Install MyDay App (PWA)</strong>
+            <p>
+              Install MyDay on your laptop or phone home screen for offline access and background push notifications even when closed.
+            </p>
+            {isInstalledPwa ? (
+              <span className="account-status" style={{ marginTop: 12 }}>
+                <CheckCircle2 /> Installed as App
+              </span>
+            ) : installPrompt ? (
+              <motion.button
+                type="button"
+                className="button-primary"
+                style={{ marginTop: 12, width: '100%' }}
+                onClick={() => void handleInstallPwa()}
+                whileTap={{ scale: 0.96 }}
+              >
+                <Download size={15} /> Install MyDay App
+              </motion.button>
+            ) : (
+              <p style={{ marginTop: 10, fontSize: 12 }}>
+                <Volume2 size={13} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 4 }} />
+                On Android/Chrome use the browser menu → <strong>Install app</strong>. On iPhone Safari tap <strong>Share → Add to Home Screen</strong>.
+              </p>
+            )}
+          </aside>
+        </StaggerItem>
+      </StaggerList>
+
+      <motion.section
+        className="surface-card settings-card account-card"
+        aria-labelledby="account-heading"
+        initial={{ opacity: 0, y: 14 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.36, delay: 0.14, ease: EASE_EXPO }}
+      >
+        <div className="settings-title">
+          <span className="settings-icon settings-icon-emerald"><ShieldCheck /></span>
+          <div>
+            <h2 id="account-heading">Account</h2>
+            <p>Your tasks and notes are private to your authenticated session.</p>
+          </div>
         </div>
-      </div>
+        <div className="setting-row">
+          <div className="setting-copy">
+            <strong>Signed in as</strong>
+            <span>{user?.email || 'MyDay account'}</span>
+          </div>
+          <span className="account-status"><CheckCircle2 />Active</span>
+        </div>
+      </motion.section>
     </div>
   );
 };
-

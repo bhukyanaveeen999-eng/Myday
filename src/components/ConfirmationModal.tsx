@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
 import { AlertTriangle } from 'lucide-react';
+import { AnimatedModal, SPRING_SNAPPY } from './MotionPrimitives';
 
 interface ConfirmationModalProps {
   isOpen: boolean;
@@ -24,47 +26,98 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
   onConfirm,
   onCancel,
 }) => {
-  if (!isOpen) return null;
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    const focusable = () =>
+      dialog?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      ) ?? [];
+    const timer = window.setTimeout(() => focusable()[0]?.focus(), 40);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isLoading) {
+        event.preventDefault();
+        onCancel();
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) return;
+      if (event.shiftKey && document.activeElement === items[0]) {
+        event.preventDefault();
+        items[items.length - 1].focus();
+      } else if (!event.shiftKey && document.activeElement === items[items.length - 1]) {
+        event.preventDefault();
+        items[0].focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('keydown', onKeyDown);
+      previousFocus?.focus();
+    };
+  }, [isOpen, isLoading, onCancel]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs">
-      <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-6 border border-gray-200">
+    <AnimatedModal
+      isOpen={isOpen}
+      onClose={onCancel}
+      disabled={isLoading}
+      maxWidth={420}
+      role="alertdialog"
+      ariaLabelledBy="confirmation-title"
+      ariaDescribedBy="confirmation-message"
+    >
+      <div ref={dialogRef} className="grid gap-4">
         <div className="flex items-start gap-3">
           {isDangerous && (
-            <div className="p-2 bg-red-100 text-red-600 rounded-full shrink-0">
+            <motion.div
+              className="p-2 bg-red-50 text-red-600 rounded-lg shrink-0 border border-red-100"
+              initial={{ scale: 0.7, rotate: -12 }}
+              animate={{ scale: 1, rotate: 0 }}
+              transition={SPRING_SNAPPY}
+            >
               <AlertTriangle className="w-5 h-5" />
-            </div>
+            </motion.div>
           )}
           <div className="flex-1">
-            <h3 className="text-lg font-semibold text-gray-900">{title}</h3>
-            <p className="mt-1 text-sm text-gray-600">{message}</p>
+            <h3 id="confirmation-title" className="text-base font-semibold text-gray-900 m-0">
+              {title}
+            </h3>
+            <p id="confirmation-message" className="mt-1.5 text-sm text-gray-600 mb-0">
+              {message}
+            </p>
           </div>
         </div>
 
-        <div className="mt-6 flex justify-end gap-3">
-          <button
+        <div className="editor-actions">
+          <motion.button
             type="button"
             disabled={isLoading}
             onClick={onCancel}
-            className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+            className="button-secondary"
+            whileTap={{ scale: 0.96 }}
           >
             {cancelLabel}
-          </button>
-          <button
+          </motion.button>
+          <motion.button
             type="button"
             disabled={isLoading}
             onClick={onConfirm}
-            className={`px-4 py-2 text-sm font-medium text-white rounded-md focus:outline-none focus:ring-2 disabled:opacity-50 ${
+            whileTap={{ scale: 0.96 }}
+            className={
               isDangerous
-                ? 'bg-red-600 hover:bg-red-700 focus:ring-red-500'
-                : 'bg-blue-600 hover:bg-blue-700 focus:ring-blue-500'
-            }`}
+                ? 'inline-flex min-h-[38px] items-center justify-center px-3.5 rounded-lg text-[13px] font-semibold text-white bg-red-600 hover:bg-red-700 border border-red-600 disabled:opacity-50'
+                : 'button-primary'
+            }
           >
-            {isLoading ? 'Processing...' : confirmLabel}
-          </button>
+            {isLoading ? 'Please wait…' : confirmLabel}
+          </motion.button>
         </div>
       </div>
-    </div>
+    </AnimatedModal>
   );
 };
-

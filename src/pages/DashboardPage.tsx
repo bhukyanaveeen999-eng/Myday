@@ -1,351 +1,395 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import gsap from 'gsap';
+import { ArrowRight, CalendarDays, Check, CheckCircle2, Circle, Clock3, FileText, ListTodo, Loader2, Plus, Sparkles } from 'lucide-react';
 import { taskService } from '../services/taskService';
-import type { Task, TaskPriority, TaskSummary } from '../types/database.types';
-import { combineDateAndTime, formatDateTime } from '../utils/dateUtils';
-import { DatePicker } from '../components/DatePicker';
-import { TimePicker } from '../components/TimePicker';
-import { CheckSquare, Clock, CheckCircle2, ListTodo, Plus, Calendar, ArrowRight, AlertCircle, Loader2 } from 'lucide-react';
+import type { Task, TaskPriority } from '../types/database.types';
+import { formatDateTime } from '../utils/dateUtils';
+import { useAuth } from '../context/AuthContext';
+import { useDynamicToasts } from '../context/ToastContext';
+import {
+  AnimatedNumber,
+  EASE_EXPO,
+  SPRING_GENTLE,
+  SPRING_SNAPPY,
+  StaggerItem,
+  StaggerList,
+  celebrateTaskComplete,
+} from '../components/MotionPrimitives';
+
+const dayKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const taskDay = (task: Task) => (task.scheduled_at ? dayKey(new Date(task.scheduled_at)) : '');
 
 export const DashboardPage: React.FC = () => {
-  const [summary, setSummary] = useState<TaskSummary>({
-    total: 0,
-    pending: 0,
-    completed: 0,
-    upcoming: [],
-  });
+  const { user } = useAuth();
+  const { showAppreciation } = useDynamicToasts();
+  const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
+  const [title, setTitle] = useState('');
+  const [priority, setPriority] = useState<TaskPriority>('medium');
+  const [creating, setCreating] = useState(false);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
-  // Quick Task Creation state
-  const [quickTitle, setQuickTitle] = useState('');
-  const [quickDate, setQuickDate] = useState('');
-  const [quickTime, setQuickTime] = useState('');
-  const [quickPriority, setQuickPriority] = useState<TaskPriority>('medium');
-  const [isCreatingQuick, setIsCreatingQuick] = useState(false);
-  const [quickError, setQuickError] = useState<string | null>(null);
-
-  const fetchSummary = async () => {
+  const loadTasks = useCallback(async () => {
     try {
-      setLoading(true);
       setError(null);
-      const data = await taskService.getTaskSummary();
-      setSummary(data);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to load dashboard data.';
-      setError(msg);
+      setTasks(await taskService.getTasks('all'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Your tasks could not be loaded.');
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchSummary();
   }, []);
 
-  const handleQuickCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setQuickError(null);
+  useEffect(() => {
+    void loadTasks();
+  }, [loadTasks]);
 
-    if (!quickTitle.trim()) {
-      setQuickError('Please enter a task title.');
-      return;
-    }
+  const pending = useMemo(() => tasks.filter((task) => task.status === 'pending'), [tasks]);
+  const completed = tasks.filter((task) => task.status === 'completed').length;
+  const completion = tasks.length ? Math.round((completed / tasks.length) * 100) : 0;
+  const today = dayKey(new Date());
+  const todayTasks = pending.filter((task) => taskDay(task) === today);
+  const upcoming = pending.slice(0, 6);
+  const rawName = String(user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'there').split(/[ ._-]/)[0];
+  const cleanedName = rawName.replace(/\d+$/, '') || rawName;
+  const firstName = cleanedName.charAt(0).toUpperCase() + cleanedName.slice(1);
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const greetingEmoji = hour < 12 ? '☀️' : hour < 18 ? '🌤️' : '🌙';
+  const statsRef = useRef<HTMLDivElement>(null);
 
-    // If time is chosen without a date, default to today's date
-    let effectiveDate = quickDate;
-    if (!effectiveDate && quickTime) {
-      const today = new Date();
-      const yyyy = today.getFullYear();
-      const mm = String(today.getMonth() + 1).padStart(2, '0');
-      const dd = String(today.getDate()).padStart(2, '0');
-      effectiveDate = `${yyyy}-${mm}-${dd}`;
-    }
+  useEffect(() => {
+    if (loading || !statsRef.current) return;
+    if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const cards = statsRef.current.querySelectorAll('.stat-card');
+    if (!cards.length) return;
+    gsap.fromTo(
+      cards,
+      { y: 14, opacity: 0.7 },
+      { y: 0, opacity: 1, duration: 0.42, stagger: 0.07, ease: 'power3.out', clearProps: 'transform' }
+    );
+  }, [loading]);
 
+  const week = useMemo(() => {
+    const now = new Date();
+    const mondayOffset = (now.getDay() + 6) % 7;
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - mondayOffset);
+    return Array.from({ length: 7 }, (_, index) => {
+      const date = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + index);
+      return { date, key: dayKey(date), label: new Intl.DateTimeFormat('en', { weekday: 'short' }).format(date) };
+    });
+  }, []);
+
+  const handleQuickAdd = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!title.trim()) return;
     try {
-      setIsCreatingQuick(true);
+      setCreating(true);
+      setError(null);
       await taskService.createTask({
-        title: quickTitle.trim(),
+        title: title.trim(),
         description: null,
-        scheduled_at: effectiveDate ? combineDateAndTime(effectiveDate, quickTime) : null,
-        priority: quickPriority,
+        scheduled_at: null,
+        priority,
         status: 'pending',
         timezone: 'Asia/Kolkata',
       });
-      setQuickTitle('');
-      setQuickDate('');
-      setQuickTime('');
-      setQuickPriority('medium');
-      await fetchSummary();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to create task.';
-      setQuickError(msg);
+      setTitle('');
+      await loadTasks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'This task could not be added.');
     } finally {
-      setIsCreatingQuick(false);
+      setCreating(false);
     }
   };
 
-  const handleToggleTask = async (task: Task) => {
+  const handleToggle = async (task: Task, targetEl?: HTMLElement | null) => {
     try {
-      setUpdatingTaskId(task.id);
+      setUpdatingId(task.id);
+      if (task.status !== 'completed') {
+        celebrateTaskComplete(targetEl);
+        showAppreciation(task.title);
+      }
       await taskService.toggleTaskStatus(task.id, task.status);
-      await fetchSummary();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update task status.';
-      setError(msg);
+      await loadTasks();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'This task could not be updated.');
     } finally {
-      setUpdatingTaskId(null);
-    }
-  };
-
-  const getPriorityBadgeClass = (priority: Task['priority']) => {
-    switch (priority) {
-      case 'high':
-        return 'bg-red-100 text-red-700 border-red-200';
-      case 'medium':
-        return 'bg-amber-100 text-amber-700 border-amber-200';
-      case 'low':
-      default:
-        return 'bg-gray-100 text-gray-700 border-gray-200';
+      setUpdatingId(null);
     }
   };
 
   return (
-    <div className="space-y-6 pb-16 md:pb-12">
-      {/* Header & Navigation Shortcuts */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">Dashboard</h1>
-          <p className="text-sm text-gray-500">Overview of your daily tasks and schedule.</p>
-        </div>
-        <div className="flex gap-2">
-          <Link
-            to="/tasks"
-            className="inline-flex items-center px-3.5 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 shadow-xs transition-colors"
-          >
-            <Plus className="w-4 h-4 mr-1.5" />
-            Manage Tasks
-          </Link>
-          <Link
-            to="/notes"
-            className="inline-flex items-center px-3.5 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 shadow-xs transition-colors"
-          >
-            <Plus className="w-4 h-4 mr-1.5" />
-            New Note
-          </Link>
-        </div>
-      </div>
+    <div className="page-stack">
+      <motion.header
+        className="dashboard-hero"
+        aria-labelledby="welcome-title"
+        initial={{ opacity: 0, y: 12, scale: 0.99 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.42, ease: EASE_EXPO }}
+      >
+        <div className="dashboard-hero-orb dashboard-hero-orb-1" aria-hidden="true" />
+        <div className="dashboard-hero-orb dashboard-hero-orb-2" aria-hidden="true" />
 
-      {error && (
-        <div className="p-4 bg-red-50 border border-red-200 rounded-md flex items-start gap-3 text-red-700 text-sm">
-          <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
-          <div className="flex-1">
-            <p className="font-medium">Error loading dashboard</p>
-            <p className="text-xs mt-0.5">{error}</p>
-          </div>
-          <button
-            onClick={fetchSummary}
-            className="text-xs underline hover:no-underline font-medium"
-          >
-            Retry
-          </button>
-        </div>
-      )}
-
-      {/* Clickable Metrics Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        {/* Total Tasks */}
-        <Link
-          to="/tasks?status=all"
-          className="bg-white p-5 rounded-lg border border-gray-200 shadow-xs flex items-center justify-between hover:border-blue-400 hover:shadow-sm transition-all group cursor-pointer"
-        >
-          <div>
-            <p className="text-xs font-medium text-gray-500 uppercase tracking-wider">Total Tasks</p>
-            <p className="mt-1 text-2xl font-bold text-gray-900">
-              {loading ? '-' : summary.total}
-            </p>
-            <p className="mt-1 text-xs text-blue-600 flex items-center gap-1 opacity-80 group-hover:opacity-100">
-              View all <ArrowRight className="w-3 h-3" />
-            </p>
-          </div>
-          <div className="p-3 bg-blue-50 text-blue-600 rounded-lg group-hover:bg-blue-100 transition-colors">
-            <ListTodo className="w-6 h-6" />
-          </div>
-        </Link>
-
-        {/* Pending Tasks */}
-        <Link
-          to="/tasks?status=pending"
-          className="bg-white p-5 rounded-lg border border-gray-200 shadow-xs flex items-center justify-between hover:border-amber-400 hover:shadow-sm transition-all group cursor-pointer"
-        >
-          <div>
-            <p className="text-xs font-medium text-amber-600 uppercase tracking-wider">Pending</p>
-            <p className="mt-1 text-2xl font-bold text-gray-900">
-              {loading ? '-' : summary.pending}
-            </p>
-            <p className="mt-1 text-xs text-amber-600 flex items-center gap-1 opacity-80 group-hover:opacity-100">
-              View pending <ArrowRight className="w-3 h-3" />
-            </p>
-          </div>
-          <div className="p-3 bg-amber-50 text-amber-600 rounded-lg group-hover:bg-amber-100 transition-colors">
-            <Clock className="w-6 h-6" />
-          </div>
-        </Link>
-
-        {/* Completed Tasks */}
-        <Link
-          to="/tasks?status=completed"
-          className="bg-white p-5 rounded-lg border border-gray-200 shadow-xs flex items-center justify-between hover:border-green-400 hover:shadow-sm transition-all group cursor-pointer"
-        >
-          <div>
-            <p className="text-xs font-medium text-green-600 uppercase tracking-wider">Completed</p>
-            <p className="mt-1 text-2xl font-bold text-gray-900">
-              {loading ? '-' : summary.completed}
-            </p>
-            <p className="mt-1 text-xs text-green-600 flex items-center gap-1 opacity-80 group-hover:opacity-100">
-              View completed <ArrowRight className="w-3 h-3" />
-            </p>
-          </div>
-          <div className="p-3 bg-green-50 text-green-600 rounded-lg group-hover:bg-green-100 transition-colors">
-            <CheckCircle2 className="w-6 h-6" />
-          </div>
-        </Link>
-      </div>
-
-      {/* Quick Task Creation */}
-      <div className="bg-white p-5 rounded-lg border border-gray-200 shadow-xs">
-        <h2 className="text-sm font-semibold text-gray-900 mb-3">Quick Add Task</h2>
-        {quickError && (
-          <div className="mb-3 p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-700">
-            {quickError}
-          </div>
-        )}
-        <form onSubmit={handleQuickCreate} className="space-y-3">
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              type="text"
-              value={quickTitle}
-              onChange={(e) => setQuickTitle(e.target.value)}
-              placeholder="What needs to be done?"
-              className="flex-1 px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-            <select
-              value={quickPriority}
-              onChange={(e) => setQuickPriority(e.target.value as TaskPriority)}
-              aria-label="Task priority"
-              className="px-3 py-2 border border-gray-300 rounded-md text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-            >
-              <option value="low">Low Priority</option>
-              <option value="medium">Medium Priority</option>
-              <option value="high">High Priority</option>
-            </select>
-            <button
-              type="submit"
-              disabled={isCreatingQuick}
-              className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors shrink-0"
-            >
-              {isCreatingQuick ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <>
-                  <Plus className="w-4 h-4 mr-1" />
-                  Add
-                </>
-              )}
-            </button>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-medium text-gray-600">Date:</label>
-              <DatePicker value={quickDate} onChange={setQuickDate} compact />
+        <div className="dashboard-hero-body">
+          <div className="dashboard-header-meta">
+            <div className="hero-eyebrow">
+              <span>{greetingEmoji}</span>
+              <span>{new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</span>
             </div>
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-medium text-gray-600">Time:</label>
-              <TimePicker value={quickTime} onChange={setQuickTime} compact />
-            </div>
-          </div>
-        </form>
-      </div>
-
-      {/* Upcoming Scheduled Tasks */}
-      <div className="bg-white rounded-lg border border-gray-200 shadow-xs">
-        <div className="px-5 py-4 border-b border-gray-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Calendar className="w-5 h-5 text-gray-500" />
-            <h2 className="text-base font-semibold text-gray-900">Upcoming & Pending Tasks</h2>
-          </div>
-          <Link
-            to="/tasks?status=pending"
-            className="text-xs font-medium text-blue-600 hover:text-blue-700 flex items-center gap-1"
-          >
-            View all
-            <ArrowRight className="w-3.5 h-3.5" />
-          </Link>
-        </div>
-
-        <div className="divide-y divide-gray-100">
-          {loading ? (
-            <div className="p-8 text-center text-gray-500 flex flex-col items-center justify-center">
-              <Loader2 className="w-6 h-6 animate-spin text-blue-600 mb-2" />
-              <p className="text-sm">Loading tasks...</p>
-            </div>
-          ) : summary.upcoming.length === 0 ? (
-            <div className="p-8 text-center text-gray-500">
-              <CheckSquare className="w-8 h-8 mx-auto text-gray-400 mb-2" />
-              <p className="text-sm font-medium text-gray-700">No pending tasks!</p>
-              <p className="text-xs text-gray-400 mt-1">You are all caught up for today. Use Quick Add above to create one.</p>
-            </div>
-          ) : (
-            summary.upcoming.map((task) => (
-              <div
-                key={task.id}
-                className="p-4 flex items-center justify-between gap-3 hover:bg-gray-50 transition-colors"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <input
-                    type="checkbox"
-                    checked={task.status === 'completed'}
-                    disabled={updatingTaskId === task.id}
-                    onChange={() => handleToggleTask(task)}
-                    className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer disabled:opacity-50"
+            <AnimatePresence>
+              {!loading && (
+                <motion.span
+                  className="hero-completion-pill"
+                  initial={{ opacity: 0, scale: 0.85 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={SPRING_SNAPPY}
+                >
+                  <motion.span
+                    className="completion-pill-dot"
+                    animate={{ scale: [1, 1.4, 1], opacity: [1, 0.65, 1] }}
+                    transition={{ duration: 2.2, repeat: Infinity, ease: 'easeInOut' }}
                   />
-                  <div className="min-w-0">
-                    <p
-                      className={`text-sm font-medium truncate ${
-                        task.status === 'completed' ? 'line-through text-gray-400' : 'text-gray-900'
-                      }`}
-                    >
-                      {task.title}
-                    </p>
-                    <div className="flex items-center gap-2 mt-0.5">
-                      {task.scheduled_at && (
-                        <span className="text-xs text-gray-500 flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-gray-400" />
-                          {formatDateTime(task.scheduled_at)}
-                        </span>
-                      )}
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded border capitalize font-medium ${getPriorityBadgeClass(
-                          task.priority
-                        )}`}
-                      >
-                        {task.priority}
+                  <Sparkles size={12} />
+                  <AnimatedNumber value={completion} suffix="% complete" />
+                </motion.span>
+              )}
+            </AnimatePresence>
+          </div>
+          <h1 id="welcome-title">{greeting}, {firstName}</h1>
+          <p>Here is what needs your attention today.</p>
+        </div>
+
+        <div className="dashboard-actions">
+          <motion.div whileHover={{ y: -1.5 }} whileTap={{ scale: 0.96 }} transition={SPRING_SNAPPY}>
+            <Link className="hero-btn-secondary" to="/calendar"><CalendarDays />Calendar</Link>
+          </motion.div>
+          <motion.div whileHover={{ y: -1.5 }} whileTap={{ scale: 0.96 }} transition={SPRING_SNAPPY}>
+            <Link className="hero-btn-primary" to="/tasks"><Plus />New task</Link>
+          </motion.div>
+        </div>
+      </motion.header>
+
+      <AnimatePresence>
+        {error && (
+          <motion.div
+            className="error-panel"
+            role="alert"
+            initial={{ opacity: 0, y: -8, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={SPRING_SNAPPY}
+          >
+            <Circle />
+            <span>{error}</span>
+            <button className="button-quiet" onClick={() => void loadTasks()} type="button">Try again</button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <StaggerList ref={statsRef} className="stats-grid" aria-label="Task overview">
+        <StaggerItem>
+          <motion.div whileHover={{ y: -3, scale: 1.01 }} whileTap={{ scale: 0.97 }} transition={SPRING_SNAPPY}>
+            <Link className="stat-card stat-card-indigo" to="/tasks?status=pending">
+              <div>
+                <p>Pending tasks</p>
+                <strong>{loading ? '—' : <AnimatedNumber value={pending.length} />}</strong>
+              </div>
+              <span className="stat-icon blue"><ListTodo /></span>
+            </Link>
+          </motion.div>
+        </StaggerItem>
+        <StaggerItem>
+          <motion.div whileHover={{ y: -3, scale: 1.01 }} whileTap={{ scale: 0.97 }} transition={SPRING_SNAPPY}>
+            <Link className="stat-card stat-card-amber" to={`/calendar?date=${today}`}>
+              <div>
+                <p>Due today</p>
+                <strong>{loading ? '—' : <AnimatedNumber value={todayTasks.length} />}</strong>
+              </div>
+              <span className="stat-icon amber"><Clock3 /></span>
+            </Link>
+          </motion.div>
+        </StaggerItem>
+        <StaggerItem>
+          <motion.div whileHover={{ y: -3, scale: 1.01 }} whileTap={{ scale: 0.97 }} transition={SPRING_SNAPPY}>
+            <Link className="stat-card stat-card-emerald" to="/tasks?status=completed">
+              <div>
+                <p>Completed</p>
+                <strong>{loading ? '—' : <AnimatedNumber value={completed} />}</strong>
+              </div>
+              <span className="stat-icon green"><CheckCircle2 /></span>
+            </Link>
+          </motion.div>
+        </StaggerItem>
+      </StaggerList>
+
+      <motion.form
+        className="quick-add"
+        onSubmit={handleQuickAdd}
+        aria-label="Quick add a task"
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.35, delay: 0.12, ease: EASE_EXPO }}
+      >
+        <Plus aria-hidden="true" />
+        <input
+          aria-label="New task title"
+          placeholder="Quick add a task…"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+        />
+        <select
+          aria-label="Task priority"
+          className="quick-add-priority"
+          value={priority}
+          onChange={(event) => setPriority(event.target.value as TaskPriority)}
+        >
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+        <motion.button
+          className="button-primary"
+          type="submit"
+          disabled={creating || !title.trim()}
+          whileTap={{ scale: 0.94 }}
+          transition={SPRING_SNAPPY}
+        >
+          {creating ? <Loader2 className="animate-spin" /> : 'Add'}
+        </motion.button>
+      </motion.form>
+
+      <div className="dashboard-grid">
+        <motion.section
+          className="panel"
+          aria-labelledby="agenda-title"
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4, delay: 0.16, ease: EASE_EXPO }}
+        >
+          <div className="panel-header">
+            <div>
+              <h2 id="agenda-title">Upcoming &amp; Pending</h2>
+              <p>Next tasks in your queue</p>
+            </div>
+            <Link className="text-link" to="/tasks">View all <ArrowRight /></Link>
+          </div>
+          {loading ? (
+            <div className="task-list" aria-label="Loading tasks">
+              {[1, 2, 3].map((item) => (
+                <div className="task-row" key={item}>
+                  <span className="skeleton" style={{ width: 17, height: 17, borderRadius: 4 }} />
+                  <span className="skeleton" style={{ width: '62%', height: 13, borderRadius: 6 }} />
+                </div>
+              ))}
+            </div>
+          ) : upcoming.length ? (
+            <div className="task-list">
+              <AnimatePresence initial={false}>
+                {upcoming.map((task) => (
+                  <motion.div
+                    className={`task-row priority-stripe-${task.priority}`}
+                    key={task.id}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, x: 16 }}
+                    transition={{ duration: 0.16, ease: EASE_EXPO }}
+                  >
+                    <input
+                      className="task-check"
+                      type="checkbox"
+                      checked={task.status === 'completed'}
+                      disabled={updatingId === task.id}
+                      onChange={(e) => void handleToggle(task, e.currentTarget)}
+                      aria-label={`Complete ${task.title}`}
+                    />
+                    <div className="task-copy">
+                      <strong className={task.status === 'completed' ? 'is-complete' : ''}>{task.title}</strong>
+                      <span>
+                        <Clock3 />
+                        {task.scheduled_at ? formatDateTime(task.scheduled_at) : 'Unscheduled'}
+                        <i className={`priority-dot ${task.priority}`} title={`${task.priority} priority`} />
                       </span>
                     </div>
-                  </div>
-                </div>
-
-                <Link
-                  to="/tasks"
-                  className="text-xs text-gray-400 hover:text-gray-600 px-2 py-1"
-                >
-                  Manage
-                </Link>
-              </div>
-            ))
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+            </div>
+          ) : (
+            <motion.div
+              className="empty-state"
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={SPRING_GENTLE}
+            >
+              <Check />
+              <strong>All caught up</strong>
+              <p>No pending tasks right now. Add one above when something comes up.</p>
+            </motion.div>
           )}
-        </div>
+        </motion.section>
+
+        <motion.section
+          className="panel week-panel"
+          aria-labelledby="week-title"
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4, delay: 0.22, ease: EASE_EXPO }}
+        >
+          <div className="week-heading">
+            <div>
+              <h2 id="week-title">This week</h2>
+              <p>Tap a day to view its schedule</p>
+            </div>
+            <Link className="text-link" to="/calendar" aria-label="Open full calendar">
+              <ArrowRight />
+            </Link>
+          </div>
+          <div className="week-days">
+            {week.map(({ date, key, label }, idx) => {
+              const count = tasks.filter((task) => taskDay(task) === key && task.status === 'pending').length;
+              return (
+                <motion.div
+                  key={key}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.28, delay: 0.24 + idx * 0.03, ease: EASE_EXPO }}
+                  whileHover={{ y: -2 }}
+                  whileTap={{ scale: 0.93 }}
+                >
+                  <Link
+                    to={`/calendar?date=${key}`}
+                    className={`week-day ${key === today ? 'today' : ''}`}
+                    aria-label={`${new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long' }).format(date)}, ${count} tasks`}
+                  >
+                    <span>{label}</span>
+                    <strong>{date.getDate()}</strong>
+                    {count > 0 && <i />}
+                  </Link>
+                </motion.div>
+              );
+            })}
+          </div>
+          <div className="week-summary">
+            <span>{loading ? ' ' : `${completed} of ${tasks.length} done`}</span>
+            <div className="progress-track" aria-label={`${completion}% complete`}>
+              <motion.span
+                initial={{ width: 0 }}
+                animate={{ width: `${completion}%` }}
+                transition={{ duration: 0.7, ease: EASE_EXPO }}
+              />
+            </div>
+            <strong>{loading ? '—' : <AnimatedNumber value={completion} suffix="%" />}</strong>
+          </div>
+          <div className="week-quick-links">
+            <Link className="text-link" to="/notes">
+              <FileText /> Open Notes <ArrowRight />
+            </Link>
+          </div>
+        </motion.section>
       </div>
     </div>
   );

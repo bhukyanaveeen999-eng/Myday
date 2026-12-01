@@ -1,0 +1,33 @@
+{
+  "name": "MyDay — Tasks, Notes & Schedule",
+  "short_name": "MyDay",
+  "description": "Personal tasks, calendar, and notes with scheduled reminders and custom ringtones.",
+  "start_url": "/dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f5f7ff",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/myday.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Tasks",
+      "short_name": "Tasks",
+      "url": "/tasks",
+      "icons": [{ "src": "/myday.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "Notes",
+      "short_name": "Notes",
+      "url": "/notes",
+      "icons": [{ "src": "/myday.svg", "sizes": "any", "type": "image/svg+xml" }]
+    }
+  ]
+}
