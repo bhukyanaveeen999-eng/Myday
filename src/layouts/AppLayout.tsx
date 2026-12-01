@@ -46,6 +46,9 @@ export const AppLayout: React.FC = () => {
   const connection = useSupabaseConnection();
   useTaskReminders(user?.id);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [notifPermission, setNotifPermission] = useState<string>(() =>
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
+  );
   const [introDone, setIntroDone] = useState(false);
   const email = user?.email ?? 'MyDay member';
   const initial = email.charAt(0).toUpperCase();
@@ -201,6 +204,23 @@ export const AppLayout: React.FC = () => {
             {routeNames[location.pathname] || 'Workspace'}
           </span>
           <div className="topbar-right">
+            {notifPermission === 'default' && (
+              <button
+                type="button"
+                className="button-secondary"
+                style={{ minHeight: 30, padding: '0 10px', fontSize: 12 }}
+                onClick={async () => {
+                  try {
+                    const res = await Notification.requestPermission();
+                    setNotifPermission(res);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                🔔 Enable pop-ups
+              </button>
+            )}
             <span className="topbar-date">
               {new Intl.DateTimeFormat('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date())}
             </span>

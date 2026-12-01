@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowRight, Check, VolumeX, X } from 'lucide-react';
+import { ArrowRight, BellRing, Check, Clock3, Volume2, VolumeX, X } from 'lucide-react';
 import type { Task } from '../types/database.types';
 import { SPRING_SNAPPY } from '../components/MotionPrimitives';
-import { stopRingtone } from '../services/soundService';
+import { stopRingtone, unlockAudioContext } from '../services/soundService';
+import { startTabBlink, stopTabBlink } from '../utils/tabAlert';
 import { formatDateTime } from '../utils/dateUtils';
 
 type ToastKind = 'appreciation' | 'reminder' | 'alarm';
@@ -23,6 +24,15 @@ interface DynamicToast {
   onDismiss?: () => void;
 }
 
+interface ActiveAlarmModal {
+  task: Task;
+  statusNote?: string;
+  onComplete?: () => void;
+  onStop?: () => void;
+  onSnooze?: () => void;
+  onUnmute?: () => void;
+}
+
 interface ToastContextValue {
   showAppreciation: (taskTitle?: string) => void;
   showPendingReminder: (pendingTasks: Task[]) => void;
@@ -31,6 +41,8 @@ interface ToastContextValue {
     options?: {
       onComplete?: () => void;
       onStop?: () => void;
+      onSnooze?: () => void;
+      onUnmute?: () => void;
       statusNote?: string;
     }
   ) => void;
@@ -152,10 +164,66 @@ const ToastCard: React.FC<{ toast: DynamicToast; onDismiss: (id: string) => void
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<DynamicToast[]>([]);
+  const [activeAlarm, setActiveAlarm] = useState<ActiveAlarmModal | null>(null);
 
   const dismiss = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
+    setActiveAlarm((prev) => {
+      if (prev && `alarm-${prev.task.id}` === id) {
+        stopTabBlink();
+        return null;
+      }
+      return prev;
+    });
   }, []);
+
+  useEffect(() => {
+    if (activeAlarm) {
+      startTabBlink(activeAlarm.task.title);
+      window.postMessage(
+        {
+          source: 'myday-app',
+          type: 'MYDAY_EXT_ALARM_START',
+          payload: {
+            taskId: activeAlarm.task.id,
+            title: activeAlarm.task.title,
+            description: activeAlarm.task.description || '',
+            timeText: activeAlarm.task.scheduled_at
+              ? formatDateTime(activeAlarm.task.scheduled_at)
+              : 'Scheduled now',
+            statusNote: activeAlarm.statusNote || '',
+          },
+        },
+        '*'
+      );
+    } else {
+      stopTabBlink();
+      window.postMessage({ source: 'myday-app', type: 'MYDAY_EXT_ALARM_STOP' }, '*');
+    }
+    return () => stopTabBlink();
+  }, [activeAlarm]);
+
+  useEffect(() => {
+    const onExtMessage = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data as { source?: string; type?: string; action?: string } | undefined;
+      if (!data || data.source !== 'myday-extension' || data.type !== 'MYDAY_EXT_ACTION') return;
+      if (!activeAlarm) return;
+
+      stopRingtone();
+      if (data.action === 'complete') {
+        activeAlarm.onComplete?.();
+      } else if (data.action === 'snooze') {
+        activeAlarm.onSnooze?.();
+      } else if (data.action === 'stop') {
+        activeAlarm.onStop?.();
+      }
+      setActiveAlarm(null);
+    };
+
+    window.addEventListener('message', onExtMessage);
+    return () => window.removeEventListener('message', onExtMessage);
+  }, [activeAlarm]);
 
   const pushToast = useCallback((toast: Omit<DynamicToast, 'id'> & { id?: string }) => {
     const id = toast.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -206,33 +274,21 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       options?: {
         onComplete?: () => void;
         onStop?: () => void;
+        onSnooze?: () => void;
+        onUnmute?: () => void;
         statusNote?: string;
       }
     ) => {
-      const baseTime = task.scheduled_at
-        ? `Due ${formatDateTime(task.scheduled_at)}`
-        : 'Scheduled task is due now';
-      const detail = options?.statusNote
-        ? `${baseTime} · ${options.statusNote}`
-        : task.description
-          ? `${baseTime} — ${task.description}`
-          : baseTime;
-
-      pushToast({
-        id: `alarm-${task.id}`,
-        kind: 'alarm',
-        emoji: '⏰',
-        title: `Scheduled Alarm: ${task.title}`,
-        message: detail,
-        ctaLabel: 'View tasks',
-        ctaTo: '/tasks?status=pending',
-        actionLabel: options?.onComplete ? 'Mark done' : undefined,
-        onAction: options?.onComplete,
-        onDismiss: options?.onStop,
-        durationMs: 0,
+      setActiveAlarm({
+        task,
+        statusNote: options?.statusNote,
+        onComplete: options?.onComplete,
+        onStop: options?.onStop,
+        onSnooze: options?.onSnooze,
+        onUnmute: options?.onUnmute,
       });
     },
-    [pushToast]
+    []
   );
 
   return (
@@ -245,6 +301,116 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }}
     >
       {children}
+
+      {/* Blinking Center Alarm Pop-up Modal */}
+      <AnimatePresence>
+        {activeAlarm && (
+          <motion.div
+            className="alarm-popup-scrim"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="alarm-popup-title"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+          >
+            <motion.div
+              className="alarm-popup-card"
+              initial={{ opacity: 0, scale: 0.88, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.92, y: 12 }}
+              transition={SPRING_SNAPPY}
+            >
+              <div className="alarm-popup-blink-badge">
+                <BellRing size={14} className="alarm-bell-shake" />
+                <span>WORK NEEDED NOW!</span>
+              </div>
+
+              <div className="alarm-popup-ring-icon" aria-hidden="true">
+                ⏰
+              </div>
+
+              <h2 id="alarm-popup-title" className="alarm-popup-title">
+                {activeAlarm.task.title}
+              </h2>
+
+              {activeAlarm.task.description && (
+                <p className="alarm-popup-desc">{activeAlarm.task.description}</p>
+              )}
+
+              <div className="alarm-popup-meta">
+                <Clock3 size={14} />
+                <span>
+                  {activeAlarm.task.scheduled_at
+                    ? formatDateTime(activeAlarm.task.scheduled_at)
+                    : 'Scheduled now'}
+                </span>
+              </div>
+
+              {activeAlarm.statusNote && (
+                <p className="alarm-popup-status">{activeAlarm.statusNote}</p>
+              )}
+
+              <div className="alarm-popup-actions">
+                {activeAlarm.onComplete && (
+                  <button
+                    type="button"
+                    className="alarm-btn alarm-btn-complete"
+                    onClick={() => {
+                      stopRingtone();
+                      activeAlarm.onComplete?.();
+                      setActiveAlarm(null);
+                    }}
+                  >
+                    <Check size={16} /> Mark Done &amp; Stop
+                  </button>
+                )}
+
+                {activeAlarm.onSnooze && (
+                  <button
+                    type="button"
+                    className="alarm-btn alarm-btn-snooze"
+                    onClick={() => {
+                      stopRingtone();
+                      activeAlarm.onSnooze?.();
+                      setActiveAlarm(null);
+                    }}
+                  >
+                    💤 Snooze 5 min
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="alarm-btn alarm-btn-stop"
+                  onClick={() => {
+                    stopRingtone();
+                    activeAlarm.onStop?.();
+                    setActiveAlarm(null);
+                  }}
+                >
+                  <VolumeX size={15} /> Stop Alarm
+                </button>
+              </div>
+
+              {activeAlarm.onUnmute && (
+                <button
+                  type="button"
+                  className="alarm-unmute-link"
+                  onClick={() => {
+                    unlockAudioContext();
+                    activeAlarm.onUnmute?.();
+                  }}
+                >
+                  <Volume2 size={14} /> Tap here if sound is muted by browser
+                </button>
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div className="floating-toast-stack" aria-label="Notifications">
         <AnimatePresence initial={false}>
           {toasts.map((toast) => (

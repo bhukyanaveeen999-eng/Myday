@@ -17,6 +17,14 @@ function dismissedKey(userId: string): string {
   return `myday:alarm-dismissed:${userId}`;
 }
 
+function hasExplicitSettings(userId: string): boolean {
+  try {
+    return localStorage.getItem(`myday:reminder-settings:${userId}`) !== null;
+  } catch {
+    return false;
+  }
+}
+
 function loadDismissedTokens(userId: string): Set<string> {
   try {
     const raw = localStorage.getItem(dismissedKey(userId));
@@ -61,9 +69,18 @@ export function useTaskReminders(userId?: string): void {
       saveDismissedToken(userId, `${task.id}:${task.scheduled_at}`);
     };
 
+    const getEffectiveSettings = () => {
+      const saved = getReminderSettings(userId);
+      // If user hasn't explicitly configured Settings yet, enable in-app alarms & sound automatically
+      if (!hasExplicitSettings(userId)) {
+        return { ...saved, enabled: true, soundEnabled: true };
+      }
+      return saved;
+    };
+
     const triggerAlarmCycle = (task: Task, isRepeat = false) => {
       if (!active) return;
-      const settings = getReminderSettings(userId);
+      const settings = getEffectiveSettings();
       if (!settings.enabled) return;
 
       const token = `${task.id}:${task.scheduled_at}`;
@@ -71,21 +88,24 @@ export function useTaskReminders(userId?: string): void {
 
       clearTaskSnooze(task.id);
 
-      const scheduleNextReRing = () => {
+      const scheduleNextReRing = (fromManualSnooze = false) => {
         if (!active || loadDismissedTokens(userId).has(token)) return;
-        showScheduledAlarm(task, {
-          statusNote: 'No action taken · Rings again in 5 min',
-          onStop: () => stopAlarmForTask(task),
-          onComplete: async () => {
-            try {
-              stopAlarmForTask(task);
-              await taskService.toggleTaskStatus(task.id, task.status);
-              showAppreciation(task.title);
-            } catch {
-              // Task page handles sync errors
-            }
-          },
-        });
+        if (!fromManualSnooze) {
+          showScheduledAlarm(task, {
+            statusNote: 'No action taken · Rings again in 5 min',
+            onStop: () => stopAlarmForTask(task),
+            onSnooze: () => scheduleNextReRing(true),
+            onComplete: async () => {
+              try {
+                stopAlarmForTask(task);
+                await taskService.toggleTaskStatus(task.id, task.status);
+                showAppreciation(task.title);
+              } catch {
+                // Task page handles sync errors
+              }
+            },
+          });
+        }
 
         const timerId = window.setTimeout(async () => {
           reRingTimers.delete(task.id);
@@ -103,15 +123,19 @@ export function useTaskReminders(userId?: string): void {
         reRingTimers.set(task.id, timerId);
       };
 
-      if (settings.soundEnabled !== false) {
-        const custom = settings.ringtone === 'custom' ? getCustomRingtone(userId) : null;
-        startContinuousAlarm(
-          settings.ringtone || 'chime',
-          custom?.dataUrl,
-          RING_DURATION_MS,
-          scheduleNextReRing
-        );
-      }
+      const startSound = () => {
+        if (settings.soundEnabled !== false) {
+          const custom = settings.ringtone === 'custom' ? getCustomRingtone(userId) : null;
+          startContinuousAlarm(
+            settings.ringtone || 'chime',
+            custom?.dataUrl,
+            RING_DURATION_MS,
+            () => scheduleNextReRing(false)
+          );
+        }
+      };
+
+      startSound();
 
       if (isRepeat && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         try {
@@ -138,6 +162,11 @@ export function useTaskReminders(userId?: string): void {
           ? 'Ringing again (2 min) · Tap Stop to turn off'
           : 'Ringing for 2 min · Auto-repeats every 5 min until stopped',
         onStop: () => stopAlarmForTask(task),
+        onSnooze: () => {
+          stopRingtone();
+          scheduleNextReRing(true);
+        },
+        onUnmute: () => startSound(),
         onComplete: async () => {
           try {
             stopAlarmForTask(task);
@@ -151,7 +180,7 @@ export function useTaskReminders(userId?: string): void {
     };
 
     const check = async () => {
-      const settings = getReminderSettings(userId);
+      const settings = getEffectiveSettings();
       if (!settings.enabled) return;
 
       try {
