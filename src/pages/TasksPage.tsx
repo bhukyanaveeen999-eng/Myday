@@ -8,13 +8,17 @@ import { ConfirmationModal } from '../components/ConfirmationModal';
 import { DatePicker } from '../components/DatePicker';
 import { TimePicker } from '../components/TimePicker';
 import { combineDateAndTime, formatDateTime, toInputDate, toInputTime } from '../utils/dateUtils';
+import { useAuth } from '../context/AuthContext';
 import { useDynamicToasts } from '../context/ToastContext';
+import { subscribeToWebPush } from '../services/pushService';
+import { unlockAudioContext } from '../services/soundService';
 import { AnimatedModal, EASE_EXPO, SPRING_GENTLE, SPRING_SNAPPY, celebrateTaskComplete } from '../components/MotionPrimitives';
 
 type Filter = TaskStatus | 'all';
 const parseFilter = (value: string | null): Filter => (value === 'pending' || value === 'completed' ? value : 'all');
 
 export const TasksPage: React.FC = () => {
+  const { user } = useAuth();
   const { showAppreciation } = useDynamicToasts();
   const [searchParams, setSearchParams] = useSearchParams();
   const filter = parseFilter(searchParams.get('status'));
@@ -86,6 +90,14 @@ export const TasksPage: React.FC = () => {
     if (!title.trim()) { setFormError('Please enter a task title.'); return; }
     const effectiveDate = date || (time ? toInputDate(new Date().toISOString()) : '');
     const scheduled = effectiveDate ? combineDateAndTime(effectiveDate, time) : null;
+    unlockAudioContext();
+    if (scheduled && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      void Notification.requestPermission().then((perm) => {
+        if (perm === 'granted' && user?.id) {
+          void subscribeToWebPush(user.id);
+        }
+      });
+    }
     try {
       setIsSubmitting(true);
       if (editing) {

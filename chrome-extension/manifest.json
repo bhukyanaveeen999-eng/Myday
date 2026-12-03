@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "MyDay — Global Task Alarm Overlay",
-  "version": "1.0.0",
-  "description": "Displays MyDay's blinking scheduled task alarm modal on every webpage you visit until you mark it done or stop it.",
-  "permissions": ["storage", "tabs"],
+  "version": "1.1.0",
+  "description": "Displays MyDay's blinking scheduled task alarm modal on every tab switch and webpage until you mark it done or stop it.",
+  "permissions": ["storage", "tabs", "scripting", "notifications"],
+  "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
   },
